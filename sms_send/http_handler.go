@@ -1,11 +1,13 @@
 package main
 
 import (
+	"crypto/subtle"
 	"database/sql"
 	"fmt"
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -33,6 +35,7 @@ func init() {
 // SMSReciveRequest 接收来自 asterisk 的请求结构
 type SMSReciveRequest struct {
 	Secret    string `json:"secret"`
+	Device    string `json:"device"`
 	Number    string `json:"number"`
 	Time      string `json:"time"`
 	Text      string `json:"text"`
@@ -58,6 +61,7 @@ type APIResponse struct {
 }
 
 type CallRequest struct {
+	EventID   string `json:"event_id"`
 	Secret    string `json:"secret"`
 	Number    string `json:"number"`
 	Name      string `json:"name"`
@@ -71,6 +75,8 @@ type CallRequest struct {
 
 // Conversation represents a summary of an SMS conversation.
 type Conversation struct {
+	Device        string `json:"device"`
+	LineLabel     string `json:"line_label"`
 	OtherParty    string `json:"other_party"`
 	LastMessage   string `json:"last_message"`
 	LastMessageAt string `json:"last_message_at"`
@@ -102,6 +108,14 @@ func setupRoutes() {
 	authApi.Use(authMiddleware())
 	{
 		authApi.POST("/sms/send", sendSMSHandler)
+		authApi.GET("/sms/devices", func(c *gin.Context) {
+			c.JSON(http.StatusOK, APIResponse{Success: true, Data: smsLines})
+		})
+		authApi.GET("/settings/telegram", getTelegramSettings)
+		authApi.PUT("/settings/telegram/:device", putTelegramSettings)
+		authApi.DELETE("/settings/telegram/:device", deleteTelegramSettings)
+		authApi.GET("/settings/bark", getBarkSettings)
+		authApi.PUT("/settings/bark", putBarkSettings)
 		authApi.GET("/sms/conversations", getConversationsHandler)
 		authApi.GET("/sms/conversation/:number", getConversationDetailsHandler)
 	}
@@ -151,11 +165,20 @@ func validateSecretHandler(c *gin.Context) {
 func getConversationsHandler(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
+	if page < 1 {
+		page = 1
+	}
+	if page > 1000000 {
+		page = 1000000
+	}
+	if limit < 1 || limit > 100 {
+		limit = 10
+	}
 	offset := (page - 1) * limit
 
 	// First, get the total number of conversations
 	var total int
-	totalQuery := `SELECT COUNT(*) FROM (SELECT DISTINCT IF(direction = 'incoming', from_number, to_number) as other_party FROM sms_log) AS T`
+	totalQuery := `SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE(device,'quectel0') AS line, IF(direction = 'incoming', from_number, to_number) as other_party FROM sms_log) AS T`
 	err := db.QueryRow(totalQuery).Scan(&total)
 	if err != nil {
 		log.Errorf("Error querying total conversations: %v", err)
@@ -166,19 +189,20 @@ func getConversationsHandler(c *gin.Context) {
 	// Then, get the paginated list of conversations
 	query := `
         SELECT 
-            other_party, 
+            other_party, line,
             (SELECT body FROM sms_log WHERE id = T.max_id) as last_message, 
             (SELECT created_at FROM sms_log WHERE id = T.max_id) as last_message_at, 
             T.total_messages
         FROM (
             SELECT 
                 IF(direction = 'incoming', from_number, to_number) as other_party, 
+                COALESCE(device,'quectel0') AS line,
                 MAX(id) as max_id, 
                 COUNT(*) as total_messages
             FROM sms_log
-            GROUP BY other_party
+            GROUP BY line, other_party
         ) AS T
-        ORDER BY last_message_at DESC
+        ORDER BY T.max_id DESC
         LIMIT ? OFFSET ?;
     `
 
@@ -194,7 +218,7 @@ func getConversationsHandler(c *gin.Context) {
 	for rows.Next() {
 		var conv Conversation
 		var lastMessageAt time.Time
-		if err := rows.Scan(&conv.OtherParty, &conv.LastMessage, &lastMessageAt, &conv.TotalMessages); err != nil {
+		if err := rows.Scan(&conv.OtherParty, &conv.Device, &conv.LastMessage, &lastMessageAt, &conv.TotalMessages); err != nil {
 			log.Errorf("Error scanning conversation row: %v", err)
 			continue
 		}
@@ -202,6 +226,12 @@ func getConversationsHandler(c *gin.Context) {
 			conv.LastMessageAt = lastMessageAt.In(appLocation).Format("2006-01-02 15:04:05")
 		} else {
 			conv.LastMessageAt = ""
+		}
+		conv.LineLabel = conv.Device
+		if line, ok := lookupSMSLine(conv.Device); ok {
+			conv.LineLabel = line.Label
+		} else if conv.Device == unknownSMSDevice {
+			conv.LineLabel = "未识别线路"
 		}
 		conversations = append(conversations, conv)
 	}
@@ -212,15 +242,21 @@ func getConversationsHandler(c *gin.Context) {
 // getConversationDetailsHandler handles fetching all messages for a specific number.
 func getConversationDetailsHandler(c *gin.Context) {
 	number := c.Param("number")
+	device := c.DefaultQuery("device", legacySMSDevice)
+	if !smsLineID.MatchString(device) {
+		c.JSON(http.StatusBadRequest, APIResponse{Message: "无效的线路"})
+		return
+	}
 
 	query := `
         SELECT id, direction, from_number, to_number, body, status, phone_id, created_at 
         FROM sms_log 
-        WHERE from_number = ? OR to_number = ? 
-        ORDER BY created_at ASC;
+        WHERE COALESCE(device,'quectel0') = ?
+          AND IF(direction = 'incoming', from_number, to_number) = ?
+        ORDER BY created_at ASC, id ASC;
     `
 
-	rows, err := db.Query(query, number, number)
+	rows, err := db.Query(query, device, number)
 	if err != nil {
 		log.Errorf("Error querying conversation details for %s: %v", number, err)
 		c.JSON(http.StatusInternalServerError, APIResponse{Success: false, Message: "Failed to retrieve conversation details"})
@@ -262,55 +298,68 @@ func sendSMSHandler(c *gin.Context) {
 		return
 	}
 
-	// Default device if not provided
-	if req.Device == "" {
-		req.Device = "quectel0"
+	if req.Device == "" && len(smsLines) == 1 {
+		req.Device = smsLines[0].ID
 	}
+	if _, ok := lookupSMSLine(req.Device); !ok {
+		c.JSON(http.StatusBadRequest, APIResponse{Message: "请选择可用的发送线路"})
+		return
+	}
+	if err := validateSMSInput(req.Device, req.Recipient, req.Message); err != nil {
+		c.JSON(http.StatusBadRequest, APIResponse{Message: err.Error()})
+		return
+	}
+	if err := submitSMS(req.Device, req.Recipient, req.Message); err != nil {
+		c.JSON(http.StatusServiceUnavailable, APIResponse{Message: "未能确认短信提交，请查看网页记录后再重试"})
+		return
+	}
+	c.JSON(http.StatusOK, APIResponse{Success: true, Message: "短信已提交发送"})
+}
 
-	// Get AMI config from DB for every request to ensure it's up to date
+func submitSMS(device, recipient, message string) error {
+	if _, ok := lookupSMSLine(device); !ok {
+		return fmt.Errorf("SMS line unavailable")
+	}
+	if err := validateSMSInput(device, recipient, message); err != nil {
+		return err
+	}
 	amiConfig, err := GetAMIConfigFromDB(db)
 	if err != nil {
-		log.Printf("Error getting AMI config from DB: %v", err)
-		c.JSON(http.StatusInternalServerError, APIResponse{Success: false, Message: "Failed to get AMI configuration"})
-		return
+		return err
 	}
-
-	// Send the SMS via shell command
-	amiResponse, err := SendSMSShell(amiConfig, req.Device, req.Recipient, req.Message)
-
-	smsStatus := "sent"
+	_, err = SendSMS(amiConfig, device, recipient, message)
+	status := "queued"
 	if err != nil {
-		smsStatus = "failed"
-		log.Printf("Error sending SMS via AMI: %v", err)
-		// Log the failed attempt before returning an error response
-		if logErr := insertSMSLog("outgoing", "unknown", req.Recipient, req.Message, smsStatus, req.Device); logErr != nil {
-			log.Errorf("Failed to log outgoing SMS: %v", logErr)
-		}
-		c.JSON(http.StatusInternalServerError, APIResponse{Success: false, Message: "Failed to send SMS: " + err.Error()})
-		return
+		status = "failed"
+		log.Warn("SMS submission was not confirmed by Asterisk")
 	}
-
-	// Log the successful outgoing SMS
-	if logErr := insertSMSLog("outgoing", "unknown", req.Recipient, req.Message, smsStatus, req.Device); logErr != nil {
-		log.Errorf("Failed to log outgoing SMS: %v", logErr)
+	line, _ := lookupSMSLine(device)
+	if logErr := insertSMSLog("outgoing", "unknown", recipient, message, status, line.Label, device); logErr != nil {
+		log.Error("Could not record outgoing SMS")
 	}
-
-	c.JSON(http.StatusOK, APIResponse{Success: true, Message: "短信发送成功: " + amiResponse})
+	return err
 }
 
 // CORSMiddleware 跨域中间件
 func CORSMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
-		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
-		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, X-Auth-Secret")
-		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT")
-
+		if origin := c.GetHeader("Origin"); origin != "" {
+			parsed, err := url.Parse(origin)
+			if err != nil || parsed.Host != c.Request.Host {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
+		}
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("Referrer-Policy", "no-referrer")
+		c.Header("Cache-Control", "no-store")
+		c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024*1024)
 		if c.Request.Method == "OPTIONS" {
-			c.AbortWithStatus(204)
+			c.AbortWithStatus(http.StatusNoContent)
 			return
 		}
-
 		c.Next()
 	}
 }
@@ -336,14 +385,15 @@ func smsHandler(c *gin.Context) {
 		"phone_id": smsReq.PhoneID,
 	}).Info("收到短信推送")
 
-	// 处理短信转发
-	if err := processSMS(smsReq); err != nil {
-		log.Errorf("Failed to process SMS for forwarding: %v", err)
+	inserted, err := insertIncomingSMS(smsReq)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, APIResponse{Success: false, Message: "短信尚未保存，请重试"})
+		return
 	}
-
-	// Log the incoming SMS
-	if logErr := insertSMSLog("incoming", smsReq.Number, "unknown", smsReq.Text, "received", smsReq.PhoneID); logErr != nil {
-		log.Errorf("Failed to log incoming SMS: %v", logErr)
+	if inserted {
+		if err := processSMS(smsReq); err != nil {
+			log.Error("SMS notification failed")
+		}
 	}
 
 	c.JSON(http.StatusOK, APIResponse{Success: true, Message: "短信接收并处理成功"})
@@ -351,20 +401,21 @@ func smsHandler(c *gin.Context) {
 func validateSecret(secret string) error {
 	expectedSecret := os.Getenv("FORWARD_SECRET")
 	if expectedSecret == "" {
-		log.Warn("FORWARD_SECRET is not set. Authentication is disabled.")
-		return nil // If no secret is configured, allow access
+		return fmt.Errorf("server authentication is not configured")
 	}
-	if secret != expectedSecret {
+	if subtle.ConstantTimeCompare([]byte(secret), []byte(expectedSecret)) != 1 {
 		return fmt.Errorf("密钥验证失败")
 	}
 	return nil
 }
 
 func processSMS(smsReq SMSReciveRequest) error {
+	if settings, err := loadBarkSettings(); err == nil && settings.Enabled && settings.URL != "" {
+		sendBark(settings.URL, smsReq.Number, smsReq.Text)
+	}
 	log.WithFields(log.Fields{
 		"sender": smsReq.Number,
 		"time":   smsReq.Time,
-		"text":   smsReq.Text,
 	}).Info("开始处理短信")
 
 	// Parse the ISO 8601 time string from the request
@@ -449,14 +500,15 @@ func callHandler(c *gin.Context) {
 		"duration": callReq.Duration,
 	}).Info("收到call推送")
 
-	// Process call for forwarding (if any)
-	if err := processCALL(callReq); err != nil {
-		log.Errorf("Failed to process call for forwarding: %v", err)
+	inserted, err := insertIncomingCall(callReq)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, APIResponse{Success: false, Message: "来电记录尚未保存，请重试"})
+		return
 	}
-
-	// Log the call
-	if logErr := insertCallLog(callReq.Type, callReq.Number, callReq.Name, callReq.Duration, callReq.Time, callReq.PhoneID, callReq.Source); logErr != nil {
-		log.Errorf("Failed to log call: %v", logErr)
+	if inserted {
+		if err := processCALL(callReq); err != nil {
+			log.Error("Call notification failed")
+		}
 	}
 
 	c.JSON(http.StatusOK, APIResponse{Success: true, Message: "call接收并处理成功"})
@@ -507,9 +559,9 @@ func processCALL(callReq CallRequest) error {
 	return nil
 }
 
-func insertSMSLog(direction, fromNumber, toNumber, body, status, phoneID string) error {
-	query := `INSERT INTO sms_log (direction, from_number, to_number, body, status, phone_id) VALUES (?, ?, ?, ?, ?, ?)`
-	_, err := db.Exec(query, direction, fromNumber, toNumber, body, status, phoneID)
+func insertSMSLog(direction, fromNumber, toNumber, body, status, phoneID, device string) error {
+	query := `INSERT INTO sms_log (direction, from_number, to_number, body, status, phone_id, device) VALUES (?, ?, ?, ?, ?, ?, ?)`
+	_, err := db.Exec(query, direction, fromNumber, toNumber, body, status, phoneID, device)
 	if err != nil {
 		return fmt.Errorf("failed to insert SMS log: %w", err)
 	}

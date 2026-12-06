@@ -10,6 +10,32 @@
     <div class="container">
         <h1>SMS Conversations <button id="logout-btn" class="logout-button">Logout</button></h1>
         <button id="new-sms-btn">New SMS</button>
+        <details style="margin:16px 0">
+            <summary>短信提醒 · Bark</summary>
+            <p>在 Bark App 中复制包含设备 Key 的完整推送地址，保存后可接收短信提醒。</p>
+            <label><input type="checkbox" id="bark-enabled"> 启用短信提醒</label>
+            <input type="password" id="bark-url" autocomplete="off" placeholder="https://api.day.app/你的设备Key" style="width:100%;padding:10px;box-sizing:border-box;margin:10px 0">
+            <button id="bark-save">保存通知设置</button>
+            <p id="bark-status" role="status"></p>
+        </details>
+        <details id="telegram-settings" class="settings">
+            <summary>短信收发 · Telegram</summary>
+            <div class="settings-fields">
+                <label for="telegram-device">移动线路</label>
+                <select id="telegram-device"></select>
+                <label for="telegram-token">BotFather Token</label>
+                <input id="telegram-token" type="password" autocomplete="off" spellcheck="false">
+                <p>绑定后，新收到的短信正文（含验证码）会发到你的 Telegram 私聊。</p>
+                <button id="telegram-pair">保存并生成绑定码</button>
+                <button id="telegram-remove" hidden>解除绑定并删除 Token</button>
+                <p id="telegram-status" role="status"></p>
+                <div id="telegram-binding" hidden>
+                    <p>在 Telegram 打开 <a id="telegram-bot-link" rel="noreferrer" target="_blank"></a>，点 Start 后发送这条命令。绑定码 10 分钟内有效。</p>
+                    <code id="telegram-code"></code>
+                    <button id="telegram-copy" type="button">复制绑定命令</button>
+                </div>
+            </div>
+        </details>
         <div id="conversations-list"></div>
         <div class="pagination" id="pagination-container">
             <!-- Pagination buttons will be dynamically inserted here -->
@@ -21,7 +47,9 @@
         <div class="modal-content">
             <span class="close-button">&times;</span>
             <h2>Send New SMS</h2>
-            <input type="text" id="recipient-input" placeholder="Recipient Number">
+            <label for="sms-device">发送线路</label>
+            <select id="sms-device"></select>
+            <input type="text" id="recipient-input" inputmode="tel" placeholder="Recipient Number">
             <textarea id="message-input" placeholder="Your message here..."></textarea>
             <button id="send-new-sms-btn">Send</button>
         </div>

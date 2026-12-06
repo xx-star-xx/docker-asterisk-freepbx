@@ -220,3 +220,15 @@ button {
 button:hover {
     background-color: #0056b3;
 }
+
+.settings { margin: 16px 0; }
+.settings summary { cursor: pointer; font-weight: 600; }
+.settings-fields { display: grid; gap: 10px; margin: 12px 0; }
+.settings-fields input, .settings-fields select, #sms-device {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 10px;
+    font-size: 16px;
+}
+#telegram-code { overflow-wrap: anywhere; user-select: all; }
+.line-label { color: #555; }

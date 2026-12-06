@@ -1,0 +1,79 @@
+services:
+  mysql:
+    image: mysql@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5
+    container_name: ec20-mysql
+    network_mode: host
+    restart: unless-stopped
+    command: ["--mysql-native-password=ON", "--bind-address=127.0.0.1", "--mysqlx=OFF", "--innodb-buffer-pool-size=128M", "--max-connections=50", "--default-time-zone=+08:00"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in deploy/.env}
+      TZ: Asia/Shanghai
+    volumes:
+      - ./volumes/mysql:/var/lib/mysql
+      - ./mysql-init.sql:/docker-entrypoint-initdb.d/01-gateway.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+  freepbx:
+    image: ec20-gateway:telegram-multiline
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: ec20-freepbx
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      mysql: {condition: service_healthy}
+    environment:
+      TZ: Asia/Shanghai
+      DBENGINE: mysql
+      DBNAME: asterisk
+      CDRDBNAME: asteriskcdrdb
+      DBHOST: 127.0.0.1
+      DBPORT: "3306"
+      DBUSER: asterisk
+      DBPASS: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in deploy/.env}
+      USER: asterisk
+      GROUP: asterisk
+      AT_PORT: /dev/ec20-at
+      AUDIO_PORT: /dev/ttyUSB1
+      PHONE_ID: CMCC_SIM1
+      FORWARD_SECRET: ${SMS_WEB_SECRET:?Set SMS_WEB_SECRET in deploy/.env}
+      SMS_SEND_PORT: "1285"
+      SMS_BIND_ADDR: 127.0.0.1
+      TELEGRAM_PROXY_FILE: /run/secrets/ec20-telegram-proxy.env
+      APACHE_HTTP_PORT: "8081"
+      APACHE_HTTPS_PORT: "8082"
+      FAIL2BAN_ENABLE: "false"
+      ACME_ENABLE: "false"
+      HTTP_PROXY: ${PROVISION_HTTP_PROXY:-}
+      HTTPS_PROXY: ${PROVISION_HTTP_PROXY:-}
+      ALL_PROXY: ${PROVISION_HTTP_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,::1,${EC20_LAN_CIDR:-192.168.50.0/24},registry.npmmirror.com
+      SIP_EXTENSION: "6001"
+      SIP_SECRET: ${SIP_SECRET:?Set SIP_SECRET in deploy/.env}
+      PBX_ADMIN_USER: ${PBX_ADMIN_USER}
+      PBX_ADMIN_PASSWORD: ${PBX_ADMIN_PASSWORD:?Set PBX_ADMIN_PASSWORD in deploy/.env}
+    devices:
+      - ${EC20_AT_DEVICE:?Set EC20_AT_DEVICE in deploy/.env}:/dev/ec20-at:rwm
+      - /dev/snd:/dev/snd:rwm
+    group_add: ["20", "29"]
+    volumes:
+      - ./volumes/asterisk:/etc/asterisk
+      - ./volumes/asterisk_lib:/var/lib/asterisk
+      - ./volumes/spool:/var/spool/asterisk
+      - ./volumes/logs:/var/log/asterisk
+      - ./volumes/www:/var/www/html
+      - ./volumes/data:/data
+      - ${EC20_TLS_DIRECTORY:-/etc/ec20-gateway/tls}:/etc/ec20-gateway/tls:ro
+      - ${EC20_TELEGRAM_PROXY_FILE:-./secrets/telegram-proxy.env}:/run/secrets/ec20-telegram-proxy.env:ro
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+    healthcheck:
+      test: ["CMD-SHELL", "curl --noproxy '*' -fsS http://127.0.0.1:1285/login >/dev/null && asterisk -rx 'pjsip show transports' | grep -Eq '^Transport: +ec20-tls +tls'"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 6

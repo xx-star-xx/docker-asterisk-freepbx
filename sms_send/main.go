@@ -30,6 +30,9 @@ var staticFiles embed.FS
 func main() {
 	log.SetFormatter(&log.JSONFormatter{})
 	log.Info("启动短信转发服务...")
+	if len(os.Getenv("FORWARD_SECRET")) < 32 {
+		log.Fatal("FORWARD_SECRET must contain at least 32 characters")
+	}
 	// 读取配置文件
 	dbConfig, err := initConfig()
 	if err != nil {
@@ -71,6 +74,18 @@ func main() {
 		log.Fatalf("Failed to create call_log table: %v", err)
 	}
 
+	if err := ensureEventColumns(); err != nil {
+		log.Fatalf("Event storage migration failed: %v", err)
+	}
+
+	if err := loadSMSLines(); err != nil {
+		log.Fatalf("Could not read SMS modem configuration: %v", err)
+	}
+	if err := initTelegramStorage(); err != nil {
+		log.Fatalf("Could not initialize Telegram and modem storage: %v", err)
+	}
+	startTelegramWorkers()
+
 	// 初始化 Gin
 	initGin()
 
@@ -88,6 +103,7 @@ func createSMSTable() error {
 		body TEXT NOT NULL,
 		status VARCHAR(20) NOT NULL, -- 'received', 'sent', 'failed'
 		phone_id VARCHAR(50),
+        event_id VARCHAR(128) UNIQUE,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);`
 	_, err := db.Exec(query)
@@ -108,6 +124,7 @@ func createCallLogTable() error {
 		duration_seconds INT,
 		call_time VARCHAR(50),
 		phone_id VARCHAR(50),
+        event_id VARCHAR(128) UNIQUE,
 		source VARCHAR(50),
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);`
@@ -163,7 +180,12 @@ func startHTTPServer() {
 		httpPort = "1285"
 	}
 	log.Infof("HTTP 服务启动，监听端口 %s", httpPort)
-	if err := router.Run(":" + httpPort); err != nil {
+	bind := os.Getenv("SMS_BIND_ADDR")
+	if bind == "" {
+		bind = "127.0.0.1"
+	}
+	server := &http.Server{Addr: bind + ":" + httpPort, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatalf("HTTP 服务启动失败: %v", err)
 	}
 }

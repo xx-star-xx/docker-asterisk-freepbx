@@ -1,0 +1,113 @@
+--- a/chan_quectel.c
++++ b/chan_quectel.c
+@@ -135,7 +135,8 @@
+ 		ast_debug(1, "Period size is %d\n", err);
+ 	}
+ 
+-	buffer_size = 4096 * 2;		/* period_size * 16; */
++	/* Bound the USB audio queue to three periods (normally 120 ms). */
++	buffer_size = period_size * 3;
+ 	err = snd_pcm_hw_params_set_buffer_size_near(handle, hwparams, &buffer_size);
+ 	if (err < 0)
+ 		ast_log(LOG_WARNING, "Problem setting buffer size of %lu: %s\n", buffer_size, snd_strerror(err));
+--- a/channel.c
++++ b/channel.c
+@@ -849,15 +849,12 @@
+ 	buf = __buf + AST_FRIENDLY_OFFSET / 2;
+ 
+ 	r = snd_pcm_readi(pvt->icard, buf + readpos, left);
+-	if (r == -EPIPE) {
+-#if DEBUG
+-		ast_log(LOG_ERROR, "XRUN read\n");
+-#endif
+-		snd_pcm_prepare(pvt->icard);
+-	} else if (r == -ESTRPIPE) {
+-		ast_log(LOG_ERROR, "-ESTRPIPE\n");
+-		snd_pcm_prepare(pvt->icard);
+-	} else if (r < 0) {
++	if (r == -EPIPE || r == -ESTRPIPE) {
++		readpos = 0;
++		left = FRAME_SIZE2;
++		if (snd_pcm_prepare(pvt->icard) >= 0)
++			snd_pcm_start(pvt->icard);
++	} else if (r < 0 && r != -EAGAIN) {
+ 		ast_log(LOG_ERROR, "Read error: %s\n", snd_strerror(r));
+ 	}
+ 
+@@ -1133,56 +1130,26 @@
+ 	return 0;
+              }
+         else {
+-	static char sizbuf[8000];
+-	static int sizpos = 0;
+-	int len = sizpos;
+-	int res = 0;
+-	/* size_t frames = 0; */
+-	snd_pcm_state_t state;
+-
+-
+-	while (ast_mutex_trylock (&pvt->lock))
+-	{
+-		CHANNEL_DEADLOCK_AVOIDANCE (channel);
+-	}
+-	if (f->datalen > sizeof(sizbuf) - sizpos) {
+-		ast_log(LOG_WARNING, "Frame too large\n");
+-		res = -1;
+-	} else {
+-		memcpy(sizbuf + sizpos, f->data.ptr, f->datalen);
+-		len += f->datalen;
+-		state = snd_pcm_state(pvt->ocard);
+-		if (state == SND_PCM_STATE_XRUN)
+-			snd_pcm_prepare(pvt->ocard);
+-		while ((res = snd_pcm_writei(pvt->ocard, sizbuf, len / 2)) == -EAGAIN) {
+-			usleep(1);
+-		}
+-		if (res == -EPIPE) {
+-#if DEBUG
+-			ast_debug(1, "XRUN write\n");
+-#endif
+-			snd_pcm_prepare(pvt->ocard);
+-			while ((res = snd_pcm_writei(pvt->ocard, sizbuf, len / 2)) == -EAGAIN) {
+-				usleep(1);
+-			}
+-			if (res != len / 2) {
+-				ast_log(LOG_ERROR, "Write error: %s\n", snd_strerror(res));
+-				res = -1;
+-			} else if (res < 0) {
+-				ast_log(LOG_ERROR, "Write error %s\n", snd_strerror(res));
+-				res = -1;
+-			}
+-		} else {
+-			if (res == -ESTRPIPE)
+-				ast_log(LOG_ERROR, "You've got some big problems\n");
+-			else if (res < 0)
+-				ast_log(LOG_NOTICE, "Error %d on write\n", res);
+-		}
+-	}
+-
+-	ast_mutex_unlock (&pvt->lock);
+-
+-	return res >= 0 ? 0 : res;
++	snd_pcm_uframes_t samples = f->datalen / sizeof(int16_t);
++	snd_pcm_sframes_t written;
++
++	while (ast_mutex_trylock(&pvt->lock)) {
++		CHANNEL_DEADLOCK_AVOIDANCE(channel);
++	}
++	written = snd_pcm_writei(pvt->ocard, f->data.ptr, samples);
++	if (written == -EPIPE || written == -ESTRPIPE) {
++		written = snd_pcm_prepare(pvt->ocard);
++		if (written >= 0)
++			written = snd_pcm_writei(pvt->ocard, f->data.ptr, samples);
++	}
++	ast_mutex_unlock(&pvt->lock);
++
++	/* A full non-blocking playout queue must not stall the bridge.
++	 * A short write discards the unqueued tail of this voice frame. */
++	if (written >= 0 || written == -EAGAIN)
++		return 0;
++	ast_log(LOG_ERROR, "Write error: %s\n", snd_strerror(written));
++	return -1;
+            }
+ }
+ #undef subclass_integer

@@ -1,160 +1,118 @@
 package main
 
 import (
-	"context"
-	"encoding/base64"
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
-	"github.com/heltonmarx/goami/ami"
 	"io"
-	"log"
-	"os/exec"
+	"net"
+	"regexp"
+	"strings"
 	"time"
 )
 
-// SendSMSDirect connects to AMI and executes the 'quectel sms' command.
-func SendSMSDirect(amiConfig *AMIConfig, device, recipient, message string) (string, error) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	amiHost := fmt.Sprintf("%s:%s", amiConfig.Host, amiConfig.Port)
+var smsDevicePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+var smsNumberPattern = regexp.MustCompile(`^\+?[0-9]{3,20}$`)
 
-	log.Printf("Connecting to AMI at %s", amiHost)
-	socket, err := ami.NewSocket(ctx, amiHost)
+func validateSMSInput(device, recipient, message string) error {
+	if !smsDevicePattern.MatchString(device) || !smsNumberPattern.MatchString(recipient) {
+		return fmt.Errorf("invalid device or recipient")
+	}
+	if message == "" || len(message) > 16384 {
+		return fmt.Errorf("message must contain 1–16384 bytes")
+	}
+	for _, r := range message {
+		if r == 0 || (r < 32 && r != '\n' && r != '\r' && r != '\t') || r == 127 {
+			return fmt.Errorf("unsupported control character in message")
+		}
+	}
+	return nil
+}
+
+// The driver accepts C-escaped text. Keep AMI headers on one physical line.
+func escapeAMIMessage(message string) string {
+	return strings.NewReplacer("\\", "\\\\", "\r", "\\r", "\n", "\\n", "\t", "\\t").Replace(message)
+}
+
+func writeAMIAction(w io.Writer, fields [][2]string) error {
+	var b strings.Builder
+	for _, field := range fields {
+		if strings.ContainsAny(field[0]+field[1], "\r\n\x00") {
+			return fmt.Errorf("invalid AMI header")
+		}
+		fmt.Fprintf(&b, "%s: %s\r\n", field[0], field[1])
+	}
+	b.WriteString("\r\n")
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+func readAMIResponse(r *bufio.Reader, actionID string) (map[string]string, error) {
+	for {
+		response := make(map[string]string)
+		total := 0
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return nil, err
+			}
+			total += len(line)
+			if total > 65536 {
+				return nil, fmt.Errorf("AMI response too large")
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break
+			}
+			key, value, ok := strings.Cut(line, ":")
+			if ok {
+				response[key] = strings.TrimSpace(value)
+			}
+		}
+		if response["ActionID"] == actionID && response["Response"] != "" {
+			return response, nil
+		}
+	}
+}
+
+// SendSMS uses the structured AMI action, never a shell or CLI command.
+func SendSMS(config *AMIConfig, device, recipient, message string) (string, error) {
+	if err := validateSMSInput(device, recipient, message); err != nil {
+		return "", err
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(config.Host, config.Port), 3*time.Second)
 	if err != nil {
 		return "", fmt.Errorf("AMI connection failed: %w", err)
 	}
-	defer socket.Close(ctx)
-	uuid, err := ami.GetUUID()
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	r := bufio.NewReader(conn)
+	if banner, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(banner, "Asterisk Call Manager/") {
+		return "", fmt.Errorf("invalid AMI greeting")
+	}
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	id := hex.EncodeToString(random[:])
+	if err := writeAMIAction(conn, [][2]string{{"Action", "Login"}, {"ActionID", id}, {"Username", config.Username}, {"Secret", config.Secret}, {"Events", "off"}}); err != nil {
+		return "", err
+	}
+	response, err := readAMIResponse(r, id)
+	if err != nil || response["Response"] != "Success" {
+		return "", fmt.Errorf("AMI authentication failed")
+	}
+	id += "-sms"
+	if err := writeAMIAction(conn, [][2]string{{"Action", "QuectelSendSMS"}, {"ActionID", id}, {"Device", device}, {"Number", recipient}, {"Message", escapeAMIMessage(message)}, {"Validity", "1440"}, {"Report", "yes"}, {"Payload", id}}); err != nil {
+		return "", err
+	}
+	response, err = readAMIResponse(r, id)
 	if err != nil {
-		return "", fmt.Errorf("failed to generate UUID for AMI action: %w", err)
+		return "", fmt.Errorf("AMI response failed: %w", err)
 	}
-	err = ami.Login(ctx, socket, amiConfig.Username, amiConfig.Secret, "Off", uuid)
-	if err != nil {
-		return "", fmt.Errorf("AMI login failed: %w", err)
+	if response["Response"] != "Success" {
+		return "", fmt.Errorf("modem rejected SMS: %s", response["Message"])
 	}
-	log.Println("AMI login successful")
-	defer ami.Logoff(ctx, socket, uuid)
-
-	// Construct the exact CLI command
-	cliCommand := fmt.Sprintf("quectel sms %s %s \"%s\"", device, recipient, message)
-
-	log.Printf("Sending AMI Command: %s", cliCommand)
-	response, err := ami.Command(ctx, socket, uuid, cliCommand)
-	if err != nil {
-		return "", fmt.Errorf("AMI command execution failed: %w", err)
-	}
-
-	// The useful response from a command is usually in the 'Output' field
-	fullResponse := fmt.Sprintf("%+v", response)
-	log.Printf("Received AMI response: %s", fullResponse)
-
-	return fullResponse, nil
-}
-
-// SendSMSOriginate connects to AMI and executes a dialplan to send SMS with special characters.
-func SendSMSOriginate(amiConfig *AMIConfig, device, recipient, message string) (string, error) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	amiHost := fmt.Sprintf("%s:%s", amiConfig.Host, amiConfig.Port)
-
-	log.Printf("Connecting to AMI at %s", amiHost)
-	socket, err := ami.NewSocket(ctx, amiHost)
-	if err != nil {
-		return "", fmt.Errorf("AMI connection failed: %w", err)
-	}
-	defer socket.Close(ctx)
-
-	uuid, err := ami.GetUUID()
-	if err != nil {
-		return "", fmt.Errorf("failed to generate UUID for AMI action: %w", err)
-	}
-
-	// 登录 AMI
-	err = ami.Login(ctx, socket, amiConfig.Username, amiConfig.Secret, "Off", uuid)
-	if err != nil {
-		return "", fmt.Errorf("AMI login failed: %w", err)
-	}
-	log.Println("AMI login successful")
-	defer ami.Logoff(ctx, socket, uuid)
-
-	encodedMessage := base64.StdEncoding.EncodeToString([]byte(message))
-
-	// --- CORRECTION 1: Prepare a slice of strings for the 'Variable' field ---
-	// The struct expects a []string, where each element is a "key=value" pair.
-	vars := []string{
-		fmt.Sprintf("RECIPIENT=%s", recipient),
-		fmt.Sprintf("DEVICE=%s", device),
-		fmt.Sprintf("MSG_B64=%s", encodedMessage),
-	}
-
-	// Create an instance of the library's `OriginateData` struct with CORRECT types
-	originateData := ami.OriginateData{
-		Channel:  "Local/s@sms-from-api",
-		Context:  "sms-from-api",
-		Exten:    "s",
-		Priority: 1,
-		Async:    "true",
-		Variable: vars,
-	}
-
-	//  Call the dedicated ami.Originate function
-	originateUUID, err := ami.GetUUID()
-	if err != nil {
-		return "", fmt.Errorf("failed to generate UUID for originate: %w", err)
-	}
-
-	log.Println("Calling ami.Originate to send SMS...")
-	response, err := ami.Originate(ctx, socket, originateUUID, originateData)
-	if err != nil {
-		return "", fmt.Errorf("AMI Originate action failed: %w", err)
-	}
-
-	responseString := fmt.Sprintf("%+v", response)
-	log.Printf("Received AMI Originate response: %s", responseString)
-
-	if response.Get("Response") != "Success" {
-		return responseString, fmt.Errorf("originate action was not successful: %s", response.Get("Message"))
-	}
-
-	return responseString, nil
-}
-
-// SendSMSShell directly executes the wrapper shell script inside the container.
-// This is a much more direct and simpler approach than using AMI Originate.
-func SendSMSShell(amiConfig *AMIConfig, device, recipient, message string) (string, error) {
-	log.Println("Attempting to send SMS by directly executing shell script...")
-	// 创建一个带超时的上下文，防止命令无限期挂起
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	// cmd := exec.Command("/usr/local/bin/send_sms_wrapper.sh", device, recipient)
-	script := "asterisk -rx \"quectel sms \\\"$1\\\" \\\"$2\\\" \\\"$(cat)\\\"\""
-	cmd := exec.CommandContext(ctx, "sh", "-c", script, "_", device, recipient)
-	//  获取命令的标准输入管道 (stdin pipe)
-	// 这是处理包含换行符等特殊字符消息的关键
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return "", fmt.Errorf("failed to get stdin pipe: %w", err)
-	}
-	// 使用 channel 来捕获协程中的写入错误
-	errChan := make(chan error, 1)
-	//  在一个单独的 goroutine 中向管道写入消息
-	// 这样做可以防止因为管道缓冲区满而导致的死锁
-	go func() {
-		defer stdin.Close()
-		_, writeErr := io.WriteString(stdin, message)
-		errChan <- writeErr // 将写入结果（无论是否为nil）发送到 channel
-	}()
-
-	//  执行命令并等待其完成，同时捕获标准输出和标准错误
-	output, execErr := cmd.CombinedOutput()
-	writeErr := <-errChan
-	if writeErr != nil {
-		return string(output), fmt.Errorf("failed to write message to stdin: %w", writeErr)
-	}
-	// 检查命令执行是否出错（包括超时）
-	if execErr != nil {
-		return string(output), fmt.Errorf("embedded shell command failed: %w", execErr)
-	}
-	// 命令成功执行
-	log.Printf("Embedded shell command executed successfully. Output: %s", string(output))
-	return string(output), nil
+	return response["Message"], nil
 }

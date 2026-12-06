@@ -7,6 +7,22 @@ AMP_MGR_SECRET=${AMP_MGR_SECRET:-amp111}
 
 INSTALL_FLAG=${WEBROOT:-/var/www/html}/.installed
 
+# Docker restart policies do not honor Compose depends_on during a host boot.
+# Wait for an authenticated database connection before invoking any FreePBX CLI.
+DB_READY=false
+for attempt in $(seq 1 60); do
+  if php -r 'try { new PDO(sprintf("mysql:host=%s;port=%s;dbname=%s", getenv("DBHOST"), getenv("DBPORT") ?: "3306", getenv("DBNAME")), getenv("DBUSER"), getenv("DBPASS"), [PDO::ATTR_TIMEOUT => 3, PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]); } catch (Throwable $e) { exit(1); }'; then
+    DB_READY=true
+    break
+  fi
+  echo "Waiting for gateway database (${attempt}/60)..."
+  sleep 2
+done
+if [ "$DB_READY" != true ]; then
+  echo "Gateway database is unavailable; startup will be retried." >&2
+  exit 1
+fi
+
   ENV_FILE="/etc/freepbx.env"
   echo "Creating environment file for cron at ${ENV_FILE}"
   # 清空旧文件
@@ -103,10 +119,10 @@ else
   fi
   # 修复缺失的 /usr/share/asterisk/agi-bin/phpagi*.php 文件。
   #fwconsole ma downloadinstall framework --force
-  fwconsole start
-  fwconsole reload --no-interaction
+  fwconsole start || exit 1
+  fwconsole reload --no-interaction || exit 1
 fi
-fwconsole chown
+fwconsole chown || exit 1
 
 ACME_HOME="/data/acme"
 ACME_SH="$ACME_HOME/acme.sh"
@@ -252,7 +268,8 @@ echo ">>> [Daemon] Starting SMS Gateway service in the background..."
 if [ -f "/usr/local/bin/sms-gateway" ]; then
     # 使用 & 将进程放到后台运行
     # 将日志输出到 stdout/stderr，以便 docker logs 可以捕获
-    /usr/local/bin/sms-gateway > /proc/1/fd/1 2>/proc/1/fd/2 &
+    ( while true; do runuser -u asterisk -- /usr/local/bin/sms-gateway; sleep 3; done ) > /proc/1/fd/1 2>/proc/1/fd/2 &
+    ( while true; do runuser -u asterisk -- php /usr/local/bin/safe_events.php --worker; sleep 3; done ) > /proc/1/fd/1 2>/proc/1/fd/2 &
     echo "SMS Gateway service started."
 else
     echo "Warning: /usr/local/bin/sms-gateway not found, skipping startup."

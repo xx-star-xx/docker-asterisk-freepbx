@@ -1,6 +1,10 @@
 #!/bin/bash
 
 set -e
+umask 027
+if [ -z "${FORWARD_SECRET:-}" ]; then echo "FORWARD_SECRET is required" >&2; exit 1; fi
+# A stopped container may retain Apache's PID file in its writable layer.
+rm -f /var/run/apache2/apache2.pid
 
 ETC_INSTALL_FLAG=${ASTETCDIR:-/etc/asterisk}/.installed
 LIB_INSTALL_FLAG=${ASTVARLIBDIR:-/var/lib/asterisk}/.installed
@@ -24,6 +28,22 @@ if [ ! -f "$LIB_INSTALL_FLAG" ]; then
     echo "Asterisk 库文件初始化完成"
 fi
 
+# Match Asterisk's own paths to the FreePBX install paths. Debian's defaults
+# otherwise keep AGI and sounds under /usr/share and silently miss our scripts.
+sed -i \
+    -e 's/^\[directories\](!)/[directories]/' \
+    -e "s|^astagidir[[:space:]]*=>.*|astagidir => ${ASTAGIDIR:-/var/lib/asterisk/agi-bin}|" \
+    -e "s|^astdatadir[[:space:]]*=>.*|astdatadir => /usr/share/asterisk|" \
+    -e "s|^astmoddir[[:space:]]*=>.*|astmoddir => ${ASTMODDIR:-/usr/lib64/asterisk/modules}|" \
+    /etc/asterisk/asterisk.conf
+# Keep packaged XML documentation in /usr/share, while FreePBX sounds persist.
+mkdir -p /var/lib/asterisk/sounds
+if [ ! -L /usr/share/asterisk/sounds ]; then
+    rsync -a --ignore-existing /usr/share/asterisk/sounds/ /var/lib/asterisk/sounds/
+    rm -rf /usr/share/asterisk/sounds
+    ln -s /var/lib/asterisk/sounds /usr/share/asterisk/sounds
+fi
+
 
 # 替换 USB 端口配置
 if [ -n "$AT_PORT" ]; then
@@ -41,7 +61,7 @@ else
 fi
 
 if [ -n "$FORWARD_SECRET" ]; then
-   echo "配置 FORWARD_SECRET:$FORWARD_SECRET"
+   echo "短信服务认证已配置"
    sed -i "/^FORWARD_SECRET=/c\FORWARD_SECRET=${FORWARD_SECRET}" /etc/asterisk/extensions_custom.conf
 else
     echo "警告: FORWARD_SECRET 环境变量未设置，使用默认配置"
@@ -65,8 +85,21 @@ fi
 
 # 创建必要的目录
 mkdir -p /data/log /data/db /var/lib/asterisk/agi-bin /var/log/asterisk/cdr-csv
+# The AGI directory is a persisted volume, so refresh the managed script on upgrades.
+install -m 0755 -o asterisk -g asterisk /usr/local/bin/safe_events.php /var/lib/asterisk/agi-bin/safe_events.php
+install -m 0755 -o asterisk -g asterisk /usr/local/bin/caller_display.py /var/lib/asterisk/agi-bin/caller_display.py
 
 chown -R asterisk /data /var/lib/asterisk/agi-bin /var/log/asterisk/cdr-csv
+# Asterisk drops supplementary groups when started by safe_asterisk. Grant its
+# primary group access only to the modem devices explicitly mapped here.
+if [ -c "${AT_PORT:-/dev/ec20-at}" ]; then
+    chown asterisk:asterisk "${AT_PORT:-/dev/ec20-at}"
+    chmod 0660 "${AT_PORT:-/dev/ec20-at}"
+fi
+if [ -d /dev/snd ]; then
+    find /dev/snd -maxdepth 1 -type c -exec chown asterisk:asterisk {} +
+    find /dev/snd -maxdepth 1 -type c -exec chmod 0660 {} +
+fi
 
 # 检查配置文件是否存在
 if [ ! -f "/etc/asterisk/quectel.conf" ]; then
@@ -82,8 +115,8 @@ echo "AT 端口: ${AT_PORT:-未设置}"
 echo "语言端口 : ${AUDIO_PORT:-未设置}"
 echo "=========================="
 
-chmod 666 /dev/ttyUSB* 2>/dev/null || true
-chmod -R 666 /dev/snd/* 2>/dev/null || true
+
+
 #chmod -R 666 /proc/asound 2>/dev/null || true
 sudo usermod -a -G dialout asterisk  2>/dev/null || true
 sudo usermod -a -G audio asterisk  2>/dev/null || true
@@ -265,11 +298,22 @@ VHOST_CONF="/etc/apache2/sites-enabled/000-default.conf"
 # 注意：您的 Dockerfile 中没有 SSL 的 VirtualHost，但我们预留逻辑
 SSL_VHOST_CONF="/etc/apache2/sites-available/default-ssl.conf"
 
-# 修改主端口配置文件 ports.conf
-# 使用 sed 将 "Listen 80" 替换为新的 HTTP 端口
-sed -i "s/Listen 80/Listen ${HTTP_PORT}/" "${PORTS_CONF}"
-# 使用 sed 将 "Listen 443" 替换为新的 HTTPS 端口
-sed -i "s/Listen 443/Listen ${HTTPS_PORT}/" "${PORTS_CONF}"
+# Render deterministically: replacing the prefix "Listen 80" also matches 8081
+# on the next start and grows it to 808181, eventually breaking all services.
+if ! [[ "$HTTP_PORT" =~ ^[1-9][0-9]{0,4}$ && "$HTTPS_PORT" =~ ^[1-9][0-9]{0,4}$ ]] ||
+   (( HTTP_PORT > 65535 || HTTPS_PORT > 65535 || HTTP_PORT == HTTPS_PORT )); then
+    echo "Invalid Apache HTTP/HTTPS ports" >&2
+    exit 1
+fi
+cat > "$PORTS_CONF" <<EOF
+Listen ${HTTP_PORT}
+<IfModule ssl_module>
+    Listen ${HTTPS_PORT}
+</IfModule>
+<IfModule mod_gnutls.c>
+    Listen ${HTTPS_PORT}
+</IfModule>
+EOF
 
 # 修改 HTTP 虚拟主机配置文件 000-default.conf
 # 使用 sed 将 "<VirtualHost *:80>" 替换为新的 HTTP 端口

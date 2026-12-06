@@ -114,7 +114,7 @@ func sendWechat(url string, title, message string) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Errorf("发送微信通知失败: %v", err)
@@ -159,7 +159,7 @@ func sendBark(url, title, body string) {
 		if code != "" {
 			msgMap.Copy = code
 			msgMap.AutoCopy = 1
-			log.Infof("检测到验证码: %s", code)
+			log.Debug("Verification code copy option prepared")
 		}
 	}
 
@@ -170,7 +170,6 @@ func sendBark(url, title, body string) {
 		return
 	}
 
-	log.Infof("Bark请求数据: %s", string(requestMsg))
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(requestMsg))
 	if err != nil {
 		log.Errorf("创建Bark请求失败: %v", err)
@@ -178,10 +177,10 @@ func sendBark(url, title, body string) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Errorf("发送Bark通知失败: %v", err)
+		log.Warn("Bark notification request failed")
 		return
 	}
 	defer resp.Body.Close()
@@ -213,7 +212,7 @@ func sendGotify(url, token, title, message string) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Errorf("发送Gotify通知失败: %v", err)
@@ -235,7 +234,7 @@ func sendNtfy(ntfyURL, topic, token, title, message string) {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Errorf("发送Ntfy通知失败: %v", err)

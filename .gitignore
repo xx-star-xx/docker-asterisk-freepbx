@@ -1,0 +1,7 @@
+/deploy/.env
+/deploy/sms-gateway
+/deploy/caller-regions.sqlite3
+/deploy/mysql-init.sql
+/deploy/secrets/
+/deploy/volumes/
+/deploy/tls/

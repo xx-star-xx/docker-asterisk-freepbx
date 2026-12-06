@@ -1,0 +1,6 @@
+.git
+deploy/.env
+deploy/mysql-init.sql
+deploy/secrets
+deploy/volumes
+deploy/tls
